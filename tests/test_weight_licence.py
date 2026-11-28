@@ -830,13 +830,12 @@ class AgreedReceiptRootTests(_WeightsFixture):
                                env_extra={"KILIX_LICENSE_RECEIPTS": moved})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_the_authoritys_override_wins_over_the_legacy_alias(self) -> None:
-        """Both variables set: the gate reads where the writer filed."""
+    def test_matching_legacy_setting_uses_the_authoritys_override(self) -> None:
         self.assertEqual(licensing.AUTHORITY_ENV_RECEIPTS,
                          LICENCE.paths.RECEIPT_STORE_ENV)
         moved = os.path.join(self.root, "moved-receipts")
         legacy = os.path.join(self.root, "legacy-receipts")
-        os.makedirs(legacy)
+        os.symlink(moved, legacy)
         self.mint_receipt(VOSK_MODEL, store=self.shared_store(
             KILIX_LICENSE_RECEIPTS=moved))
         result = self.run_tool("kilix-stt", "--install", VOSK_MODEL,
@@ -846,8 +845,7 @@ class AgreedReceiptRootTests(_WeightsFixture):
         self.assertEqual(self._spy_log_text().strip(),
                          f"voice install --model {VOSK_MODEL}")
 
-    def test_with_both_set_a_receipt_only_at_the_alias_does_not_cover(self) -> None:
-        """The control: the alias really is ignored, not merely agreeing."""
+    def test_a_conflicting_alias_refuses_even_with_a_receipt(self) -> None:
         moved = os.path.join(self.root, "moved-receipts")
         legacy = os.path.join(self.root, "legacy-receipts")
         os.makedirs(moved)
@@ -858,6 +856,19 @@ class AgreedReceiptRootTests(_WeightsFixture):
                                           "KILIX_VOICE_LICENSE_RECEIPTS": legacy})
         self.assert_refusal(result, "kilix-stt", VOSK_MODEL)
         self.assertIn(moved, result.stderr)
+        self.assertIn("KILIX_VOICE_LICENSE_RECEIPTS", result.stderr)
+        self.assertIn("KILIX_LICENSE_RECEIPTS", result.stderr)
+        self.assert_installer_never_ran(before)
+
+    def test_legacy_setting_alone_cannot_move_the_store(self) -> None:
+        legacy = os.path.join(self.root, "legacy-receipts")
+        self.mint_receipt(VOSK_MODEL, store=LICENCE.ReceiptStore(legacy))
+        before = self.store_snapshot()
+        result = self.run_tool("kilix-stt", "--install", VOSK_MODEL,
+                               env_extra={"KILIX_VOICE_LICENSE_RECEIPTS": legacy})
+        self.assert_refusal(result, "kilix-stt", VOSK_MODEL)
+        self.assertIn("KILIX_VOICE_LICENSE_RECEIPTS", result.stderr)
+        self.assertIn("KILIX_LICENSE_RECEIPTS", result.stderr)
         self.assert_installer_never_ran(before)
 
     def test_a_root_the_authority_refuses_is_a_licence_refusal(self) -> None:
@@ -1066,9 +1077,9 @@ class GateUnitTests(unittest.TestCase):
             self.assertEqual(licensing.receipt_store_root(),
                              os.path.join(root, licensing.RECEIPTS_LEAF))
 
-    def test_the_receipt_store_can_be_relocated(self) -> None:
-        with _environment(KILIX_VOICE_LICENSE_RECEIPTS="/elsewhere/receipts",
-                          KILIX_LICENSE_RECEIPTS=None):
+    def test_only_the_authority_can_relocate_the_receipt_store(self) -> None:
+        with _environment(KILIX_LICENSE_RECEIPTS="/elsewhere/receipts",
+                          KILIX_VOICE_LICENSE_RECEIPTS=None):
             self.assertEqual(licensing.receipt_store_root(), "/elsewhere/receipts")
 
     def test_the_refusal_names_the_model_and_the_command(self) -> None:
