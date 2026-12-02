@@ -81,11 +81,7 @@ AUTHORITY_API = (
 # first-use flow reached as `kilix models install` -- files there. This gate
 # reads the root from the same function, so the two cannot part company.
 AUTHORITY_ENV_RECEIPTS = "KILIX_LICENSE_RECEIPTS"
-# kilix-voice's own override, from before the authority named a root. Kept as
-# a legacy alias so a deployment that set it keeps reading where it pointed,
-# but it moves only this reader: the writer never reads it. When the
-# authority's own variable is set as well, the authority's answer wins, so
-# this gate reads where receipts are filed rather than where the alias points.
+# The legacy variable can only name the same directory as the writer.
 ENV_RECEIPTS = "KILIX_VOICE_LICENSE_RECEIPTS"
 RECEIPTS_LEAF = "license-receipts"
 
@@ -180,33 +176,24 @@ class AuthorityUnavailable(LicenseRefused):
 
 
 def receipt_store_root() -> str:
-    """Return the directory the licence authority publishes receipts into.
+    """Return the writer's receipt root and report a conflicting legacy setting.
 
-    The authority's own answer, ``kilix_license.receipt_store_root()``: the
-    root its writers file acceptances in. Composing it here instead is what
-    V-ACC-VERIFY F7 found -- a writer honouring ``$KILIX_LICENSE_RECEIPTS``
-    and a reader that did not, so an acceptance the user gave was filed where
-    this gate never looked. ``$KILIX_VOICE_LICENSE_RECEIPTS`` is still read,
-    as a legacy alias (see :data:`ENV_RECEIPTS`), only while the authority's
-    variable is unset. An authority too old to name a root leaves the
-    composition this module always used, ``$GPU_TERMINAL_HOME/license-receipts``
-    -- which is what such an authority's writers were given too.
-
-    It may import the authority, and so is called only inside a call, never at
-    import time. Any error the authority raises (a relative root, for one)
-    propagates; :func:`require_covering_receipt` turns it into a refusal.
+    Older authorities without a root accessor use the shared stack-home default.
+    Resolve this on demand so importing Voice never touches the store.
     """
-    legacy = os.environ.get(ENV_RECEIPTS)
-    if legacy and not os.environ.get(AUTHORITY_ENV_RECEIPTS):
-        return os.path.abspath(os.path.expanduser(legacy))
     try:
         import kilix_license
         named = kilix_license.receipt_store_root
-    except Exception:
+    except (ImportError, AttributeError):
         named = None
-    if named is None:
-        return os.path.join(paths.gpu_terminal_home(), RECEIPTS_LEAF)
-    return str(named())
+    root = (str(named()) if named is not None
+            else os.path.join(paths.gpu_terminal_home(), RECEIPTS_LEAF))
+    legacy = os.environ.get(ENV_RECEIPTS)
+    if legacy and os.path.realpath(os.path.expanduser(legacy)) != os.path.realpath(root):
+        raise ValueError(
+            f"{ENV_RECEIPTS} points away from the shared receipt store at {root}. "
+            f"Unset {ENV_RECEIPTS}, or use {AUTHORITY_ENV_RECEIPTS} to move the store.")
+    return root
 
 
 def authority(catalog_id: str):

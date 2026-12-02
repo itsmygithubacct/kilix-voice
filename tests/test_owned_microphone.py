@@ -76,7 +76,16 @@ class OwnedMicrophoneTests(unittest.TestCase):
         self.assertTrue(self._send({'op':'owned-stop-dictation','owner':owner})['stopped'])
         self.assertIn('final',json.loads(receiver.recv(65536)))
         self.assertLess(time.monotonic()-started,1)
-        self.assertFalse(self._send({'op':'status'})['status']['listening'])
+        capture_pid = int((Path(self.root) / "capture.pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(capture_pid, 0)
+
+        # The terminal frame follows recorder shutdown. The daemon may still
+        # be releasing the provider and its ownership before the next turn.
+        deadline = started + 1
+        while self._send({'op':'status'})['status']['listening']:
+            self.assertLess(time.monotonic(), deadline, "dictation still owns the microphone")
+            time.sleep(.01)
 
     def test_lost_client_lease_closes_capture(self):
         receiver=self.receiver();self.start(receiver)
