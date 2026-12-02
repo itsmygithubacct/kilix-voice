@@ -23,6 +23,9 @@ OP_STOP_DICTATION = "stop-dictation"
 OP_STATUS = "status"
 # A01/A08: caller-facing audio input, handed over as a descriptor.
 OP_INGEST_AUDIO = "ingest-audio"
+# Not in OPS: `ready` is valid only as the first record on a connection, and
+# the daemon answers it before reading the request it announces.
+OP_READY = "ready"
 
 OWNED_OPS = ("owned-speak", "owned-status", "owned-stop", "owned-dictate",
              "owned-dictation-status", "owned-stop-dictation", "owned-volume")
@@ -57,7 +60,11 @@ PROTOCOL_MAJOR = 1
 # A chunk subscriber that declares minor 2 or later receives one terminal
 # message after its last descriptor. A client that declares nothing, or minor
 # 1, parses every reply and datagram it understood before.
-PROTOCOL_MINOR = 2
+# Minor 3 adds the opt-in `ready` handshake (DESIGN.md, "Requests larger than
+# one unaided record"): a client about to send a request larger than
+# UNAIDED_RECORD_BYTES first asks for room. Smaller requests, and every client
+# that never sends `ready`, are served exactly as under minor 2.
+PROTOCOL_MINOR = 3
 PROTOCOL_VERSION = f"{PROTOCOL_MAJOR}.{PROTOCOL_MINOR}"
 _VERSION_TOKEN = re.compile(r"^(\d{1,3})(?:\.(\d{1,3}))?$")
 
@@ -120,6 +127,12 @@ MAX_ID_CHARS = 64
 # the daemon so an oversized request is rejected explicitly instead of failing
 # at send(2) with an opaque EMSGSIZE.
 MAX_REQUEST_BYTES = 192 * 1024
+# The largest record every supported host delivers whole without help. Linux
+# carries a MAX_REQUEST_BYTES record as it is. FreeBSD's local SOCK_SEQPACKET
+# receive space is 64 KiB (net.local.seqpacket.recvspace), and a larger
+# record is silently cut to it unless the receiver raises SO_RCVBUF on the
+# accepted socket before the record is sent: the `ready` handshake.
+UNAIDED_RECORD_BYTES = 64 * 1024
 
 # Every reply and every dictation datagram fits the SMALLEST receive buffer a
 # shipped client uses. kilix-tts, kilix-stt and the kitty fork read 1 << 16;
@@ -608,6 +621,37 @@ def _embedded_audio_length(value: object) -> int | None:
 STOP_MODE_FINISH = "finish"
 STOP_MODE_ABORT = "abort"
 STOP_MODES = (STOP_MODE_FINISH, STOP_MODE_ABORT)
+
+
+def ready_request(request_id: str, size: int) -> dict:
+    """Return the `ready` record announcing a request of ``size`` bytes."""
+    return {"op": OP_READY, "id": request_id, "v": PROTOCOL_VERSION, "bytes": size}
+
+
+def validate_ready(msg: dict) -> dict:
+    """Normalise a `ready` record: ``{"id": ..., "bytes": N}``.
+
+    ``bytes`` is the encoded size of the request that follows, from more than
+    UNAIDED_RECORD_BYTES (smaller requests need no handshake) to
+    MAX_REQUEST_BYTES (larger ones are refused before anything is sent).
+    """
+    if not isinstance(msg, dict) or msg.get("op") != OP_READY:
+        raise ProtocolError("a ready record must be an object with op 'ready'.")
+    request: dict = {"id": _request_id(msg.get("id"))}
+    if "v" in msg:
+        _protocol_version(msg.get("v"))
+    size = msg.get("bytes")
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise ProtocolError("'bytes' must be the integer size of the request "
+                            "that follows the ready record.")
+    if not UNAIDED_RECORD_BYTES < size <= MAX_REQUEST_BYTES:
+        raise ProtocolError(
+            f"'bytes' must be more than {UNAIDED_RECORD_BYTES} (smaller requests "
+            f"are sent without ready) and at most {MAX_REQUEST_BYTES}, got "
+            f"{_echo(size)}.", code=ERR_TOO_LARGE if size > MAX_REQUEST_BYTES
+            else ERR_MALFORMED)
+    request["bytes"] = size
+    return request
 
 
 def validate_request(msg: dict, session_dir: str) -> dict:

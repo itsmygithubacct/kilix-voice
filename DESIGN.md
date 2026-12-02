@@ -190,8 +190,9 @@ def validate_request(msg: dict, session_dir: str) -> dict
     # returns a normalised copy with defaults applied
 ```
 
-One encoded control request is at most `MAX_REQUEST_BYTES` (192 KiB), which is
-below the local `AF_UNIX/SOCK_SEQPACKET` message ceiling. A `speak` request
+One encoded control request is at most `MAX_REQUEST_BYTES` (192 KiB). Linux
+delivers a record that size whole; other hosts need the `ready` handshake below
+for anything over `UNAIDED_RECORD_BYTES` (64 KiB). A `speak` request
 requires non-empty `text` and may additionally carry `model`, `voice`, and
 `rate`. `model` must be in `voicelib.models.TTS_MODEL_IDS`; `voice` must match
 `[A-Za-z0-9_+-]{1,32}`; and `rate` must be one of 120, 150, 170, 200, or 240.
@@ -200,6 +201,37 @@ voice, and rate so a new client can detect an older daemon that ignored its
 selection and issue a compensating stop.
 
 Replies: `{"ok": true, "id": ...}` or `{"ok": false, "error": "..."}`.
+
+### Requests larger than one unaided record (protocol 1.3)
+
+FreeBSD's local `SOCK_SEQPACKET` receive space is 64 KiB
+(`net.local.seqpacket.recvspace`), and a larger record is silently cut to it: the
+sender's `send()` returns 65,536 and the daemon reads a 65,536-byte record. Only
+`SO_RCVBUF` raised on the *accepted* socket before the record is sent lets a
+192 KiB request through (raising it on the listening socket, or the client's
+`SO_SNDBUF`, does not). So a client announces a large request first
+(`voicelib/handshake.py`):
+
+1. A request of at most `UNAIDED_RECORD_BYTES` is sent as it always was: one
+   record after `connect()`. No extra round trip.
+2. For a larger one the client sends `{"op": "ready", "id": ..., "v": "1.3",
+   "bytes": N}`. The daemon raises `SO_RCVBUF` on that connection, checks what the
+   kernel granted, and answers `{"ok": true, "ready": true, "max_request_bytes":
+   ...}`; the client then sends the request on the same connection and the daemon
+   serves it as usual. If the kernel grants too little, the daemon refuses with
+   `unavailable`, naming `kern.ipc.maxsockbuf`.
+3. A daemon older than 1.3 answers `ready` as an unknown op (`unsupported`) and
+   hangs up. The client sends the request unannounced on a new connection, which
+   is what that daemon expects. Such daemons only run on Linux, where the record
+   arrives whole.
+4. A client older than 1.3 that sends a large request unannounced to a current
+   daemon on a host that cuts records: the record arrives exactly as long as the
+   connection's receive buffer, measured before the read. The daemon refuses it
+   with `too-large` and never parses a cut request. On Linux the buffer is above
+   `MAX_REQUEST_BYTES`, so nothing changes there.
+
+`ready` is not in `OPS`: it is valid only as the first record of a connection.
+Clients also refuse a short `send()` rather than assume the whole record left.
 Dictation datagrams: `{"partial": str}`, `{"final": str}`, `{"error": str}`.
 Status carries `speech_error` plus a monotonically increasing
 `speech_error_serial`, because synthesis and playback finish after the speak

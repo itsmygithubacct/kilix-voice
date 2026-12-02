@@ -181,8 +181,8 @@ class DaemonTestCase(unittest.TestCase):
     def test_status_advertises_the_protocol_it_speaks(self) -> None:
         status = self.request({"op": "status"})["status"]
         self.assertEqual(status["protocol"], {
-            "schema": "kilix.voice.protocol/v1", "version": "1.2",
-            "major": 1, "minor": 2})
+            "schema": "kilix.voice.protocol/v1", "version": "1.3",
+            "major": 1, "minor": 3})
 
     def test_an_incompatible_major_is_refused_naming_the_protocol(self) -> None:
         reply = self.request({"op": "status", "v": "2"})

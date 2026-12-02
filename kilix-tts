@@ -49,8 +49,8 @@ for _package_root in (_INSTALLED_LIB, _HERE):
         sys.path.insert(0, _package_root)
 
 from voicelib import (  # noqa: E402  (the import follows the path bootstrap)
-    __version__, audio, licensing, models, paths, protocol, settings, sizing,
-    tts as tts_lib, tui_shell, util)
+    __version__, audio, handshake, licensing, models, paths, protocol, settings,
+    sizing, tts as tts_lib, tui_shell, util)
 
 # A reply is a status payload at most, and the daemon answers a read as soon as
 # it is queued rather than when it finishes speaking, so neither of these has to
@@ -192,27 +192,8 @@ FIELDS = tuple(item for section in SECTIONS for item in section.items
 # --------------------------------------------------------------------------
 
 
-def control(request: dict, timeout: float = CONTROL_TIMEOUT_S) -> dict:
-    """Send one request to the daemon and return its reply.
-
-    One request, one reply, one connection: the daemon answers and hangs up, so
-    a screen somebody is reading never holds the control socket open against
-    the pane that actually wants to speak.
-    """
-    try:
-        packet = protocol.encode(request)
-    except protocol.MessageTooLarge as error:
-        # protocol.encode now enforces the limit it declares, so the refusal
-        # arrives as a typed exception rather than a length check after the
-        # fact. Keep this tool's own wording; match on the TYPE, never the text.
-        raise VoiceToolError(
-            f"the encoded voice request exceeds the local control-packet "
-            f"limit of {protocol.MAX_REQUEST_BYTES} bytes ({error}). Send "
-            "shorter text or split it into several speak requests.") from error
-    except protocol.ProtocolError as error:
-        raise VoiceToolError(str(error)) from error
-
-    path = paths.control_socket()
+def _connect(path: str, timeout: float) -> socket.socket:
+    """Return a control connection to the daemon at ``path``, or say why not."""
     endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         endpoint.settimeout(timeout)
@@ -240,10 +221,51 @@ def control(request: dict, timeout: float = CONTROL_TIMEOUT_S) -> dict:
                 "this version, or point KILIX_SESSION_HOME at a shorter path "
                 "you own — a unix socket path is limited to about 100 "
                 "characters.") from error
+    except BaseException:
+        endpoint.close()
+        raise
+    return endpoint
+
+
+def control(request: dict, timeout: float = CONTROL_TIMEOUT_S) -> dict:
+    """Send one request to the daemon and return its reply.
+
+    One request, one reply, one connection: the daemon answers and hangs up, so
+    a screen somebody is reading never holds the control socket open against
+    the pane that actually wants to speak.
+    """
+    try:
+        packet = protocol.encode(request)
+    except protocol.MessageTooLarge as error:
+        # protocol.encode now enforces the limit it declares, so the refusal
+        # arrives as a typed exception rather than a length check after the
+        # fact. Keep this tool's own wording; match on the TYPE, never the text.
+        raise VoiceToolError(
+            f"the encoded voice request exceeds the local control-packet "
+            f"limit of {protocol.MAX_REQUEST_BYTES} bytes ({error}). Send "
+            "shorter text or split it into several speak requests.") from error
+    except protocol.ProtocolError as error:
+        raise VoiceToolError(str(error)) from error
+
+    path = paths.control_socket()
+    endpoint = _connect(path, timeout)
+    try:
         attempted_send = False
         try:
+            if handshake.needs_announcement(packet) and not handshake.announce(
+                    endpoint, len(packet), str(request.get("id", ""))):
+                # A daemon older than the ready handshake answered it as an
+                # unknown op and hung up; it reads the request unannounced.
+                endpoint.close()
+                endpoint = _connect(path, timeout)
             attempted_send = True
-            endpoint.send(packet)
+            sent = endpoint.send(packet)
+            if sent != len(packet):
+                raise VoiceToolError(
+                    f"only {sent} of the request's {len(packet)} bytes fit in "
+                    "one record, so kilix-voiced received it cut short; a "
+                    "current daemon refuses it. Send shorter text.",
+                    request_may_be_active=True)
             raw = endpoint.recv(MAX_REPLY_BYTES)
         except TimeoutError as error:
             raise VoiceToolError(
@@ -251,6 +273,8 @@ def control(request: dict, timeout: float = CONTROL_TIMEOUT_S) -> dict:
                 "may be stuck on an audio device: check `pactl info`, or stop "
                 "the daemon and start it again.",
                 request_may_be_active=attempted_send) from error
+        except handshake.HandshakeError as error:
+            raise VoiceToolError(str(error), request_may_be_active=False) from error
         except OSError as error:
             raise VoiceToolError(
                 f"kilix-voiced closed the connection: {error}. Its stderr says "

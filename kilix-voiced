@@ -111,7 +111,7 @@ for _package_root in (_INSTALLED_LIB, _HERE):
 from voicelib import (
     consent,  # noqa: E402  (the import follows the path bootstrap)
     __version__, accelerator, audio, audio_input, audiofd, daemon_config, events,
-    jobs, models, paths, peercred, processes, protocol, settings,
+    handshake, jobs, models, paths, peercred, processes, protocol, settings,
     stt as stt_lib, tts as tts_lib, util)
 from voicelib.arbiter import Arbiter, ArbiterError  # noqa: E402
 from voicelib.cancel import (  # noqa: E402
@@ -571,6 +571,21 @@ class _Deferred:
 
     def __call__(self) -> dict:
         return self._compute()
+
+
+def _is_ready_record(raw: bytes) -> bool:
+    """Whether the first record on a connection is a `ready` handshake.
+
+    Only a small record can be one; anything else is read as a request, so a
+    client that never sends `ready` is served exactly as before.
+    """
+    if len(raw) > 1024 or b'"ready"' not in raw:
+        return False
+    try:
+        message = protocol.decode(raw)
+    except protocol.ProtocolError:
+        return False
+    return isinstance(message, dict) and message.get("op") == protocol.OP_READY
 
 
 class _ReceivingConnection:
@@ -1407,7 +1422,16 @@ class Daemon(OwnedTurns):
                 f"are uid {uid}. Start your own daemon: voice sessions are per "
                 "user and are never shared.", protocol.ERR_DENIED)
         try:
+            # Read before the first recv: a record longer than this is cut to
+            # exactly this length on FreeBSD (handshake.record_may_be_cut).
+            space = handshake.receive_space(conn)
             raw = conn.recv(MAX_REQUEST_BYTES + 1)
+            if raw and _is_ready_record(raw):
+                answer = self._ready(conn, raw)
+                if answer is not None:
+                    return answer
+                space = handshake.receive_space(conn)
+                raw = conn.recv(MAX_REQUEST_BYTES + 1)
         except socket.timeout:
             self._debug("a client connected and sent nothing")
             return None
@@ -1416,6 +1440,14 @@ class Daemon(OwnedTurns):
             return None
         if not raw:
             return None
+        if handshake.record_may_be_cut(len(raw), space):
+            return protocol.reply_error(
+                f"the request filled this host's {space}-byte local record "
+                "limit, so it may have been cut short, and was not read. A "
+                f"request over {protocol.UNAIDED_RECORD_BYTES} bytes must be "
+                "announced with the ready handshake (voice protocol 1.3): "
+                "update the client, or send shorter text.",
+                protocol.ERR_TOO_LARGE)
         if len(raw) > MAX_REQUEST_BYTES:
             return protocol.reply_error(
                 f"the request is larger than {MAX_REQUEST_BYTES} bytes. Read a "
@@ -1425,6 +1457,27 @@ class Daemon(OwnedTurns):
         if isinstance(conn, _ReceivingConnection) and (conn.fds or conn.truncated):
             return self._dispatch(raw, tuple(conn.fds), conn.truncated)
         return self._dispatch(raw)
+
+    def _ready(self, conn: socket.socket, raw: bytes) -> dict | None:
+        """Answer a `ready` record: None once room is made and acknowledged.
+
+        Otherwise the refusal to send instead, and the connection ends there.
+        """
+        try:
+            ready = protocol.validate_ready(protocol.decode(raw))
+        except protocol.ProtocolError as error:
+            return protocol.reply_error(
+                str(error), _carried_code(error, protocol.ERR_MALFORMED))
+        try:
+            handshake.make_room(conn)
+        except handshake.HandshakeError as error:
+            self._warn(str(error))
+            return protocol.reply_error(
+                f"kilix-voiced cannot take a {ready['bytes']}-byte request on "
+                f"this host: {error}", protocol.ERR_UNAVAILABLE)
+        conn.send(protocol.encode_reply(protocol.reply_ok(
+            ready["id"], ready=True, max_request_bytes=MAX_REQUEST_BYTES)))
+        return None
 
     def _dispatch(self, raw: bytes, fds: tuple[int, ...] = (),
                   truncated: bool = False) -> dict:
