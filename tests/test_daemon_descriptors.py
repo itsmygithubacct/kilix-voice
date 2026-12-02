@@ -15,6 +15,7 @@ import importlib.util
 import os
 import shutil
 import socket
+import sys
 import struct
 import tempfile
 import threading
@@ -144,9 +145,13 @@ class ControlDescriptors(unittest.TestCase):
             os.close(read)
         self.assertEqual(seen[0], {"n": 1, "truncated": False,
                                    "inheritable": [False], "bytes": [b"ping"]})
-        self.assertEqual(seen[1]["n"], audiofd.MAX_INBOUND_FDS)
+        # Linux hands over as many descriptors as fit and closes the rest;
+        # FreeBSD closes the whole batch when it does not fit (measured on the
+        # VM, 2026-12-02: 0 of 5, MSG_CTRUNC set). Either way it says so.
+        self.assertEqual(seen[1]["n"],
+                         audiofd.MAX_INBOUND_FDS if sys.platform.startswith("linux") else 0)
         self.assertIs(seen[1]["truncated"], True)
-        self.assertEqual(set(seen[1]["inheritable"]), {False})
+        self.assertEqual(set(seen[1]["inheritable"]), {False} if seen[1]["n"] else set())
 
     def test_a_reply_descriptor_reaches_the_peer_and_no_copy_is_kept(self) -> None:
         memfd = audiofd.sealed_readonly(b"reply audio")

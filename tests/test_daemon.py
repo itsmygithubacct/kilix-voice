@@ -33,7 +33,7 @@ import tempfile
 import time
 import unittest
 
-from voicelib import peercred
+from voicelib import handshake, peercred
 
 DAEMON = pathlib.Path(__file__).resolve().parent.parent / "kilix-voiced"
 
@@ -53,6 +53,19 @@ MAX_REPLY_BYTES = 1 << 20
 
 @unittest.skipUnless(peercred.supported(),
                      "kilix-voiced needs peer credentials (SO_PEERCRED or LOCAL_PEERCRED)")
+def _seqpacket_merges_writes() -> bool:
+    """Whether two queued writes on a local SOCK_SEQPACKET pair read as one.
+
+    Linux keeps every write a record; FreeBSD 15.1 does not (measured on the
+    VM, 2026-12-02: two sends were one 4-byte read).
+    """
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        left.send(b"ab")
+        left.send(b"cd")
+        return right.recv(16) == b"abcd"
+
+
 class DaemonTestCase(unittest.TestCase):
     """One daemon per test, in its own session directory."""
 
@@ -393,12 +406,19 @@ class DaemonTestCase(unittest.TestCase):
         self.assertTrue(self.request({"op": "status"})["ok"])
 
     def _exchange_raw(self, payload: bytes) -> bytes:
-        """Send raw bytes as one record and return the first reply record."""
+        """Send raw bytes as one record and return the first reply record.
+
+        A payload over one unaided record is announced first, as a protocol
+        1.3 client does, so the daemon parses it whole on every host (FreeBSD
+        delivers at most its 64 KiB receive space otherwise).
+        """
         client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         client.settimeout(REPLY_TIMEOUT_S)
         with client:
             client.connect(self.control)
-            client.send(payload)
+            if handshake.needs_announcement(payload):
+                self.assertTrue(handshake.announce(client, len(payload)), self._log_tail())
+            self.assertEqual(client.send(payload), len(payload))
             return client.recv(MAX_REPLY_BYTES)
 
     def test_no_single_request_ends_the_daemon(self) -> None:
@@ -460,8 +480,14 @@ class DaemonTestCase(unittest.TestCase):
                 self.fail("the refusal was not readable on the first recv: the "
                           "connection reset came first")
         reply = json.loads(raw.decode("utf-8"))
-        self.assertIs(reply["ok"], False, reply)
-        self.assertEqual(reply["code"], "malformed", reply)
+        if _seqpacket_merges_writes():
+            # FreeBSD keeps no record boundary between two writes on a local
+            # SOCK_SEQPACKET connection: both halves queued, so the one read
+            # takes the whole request, which is served. Nothing is left unread.
+            self.assertIs(reply["ok"], True, reply)
+        else:
+            self.assertIs(reply["ok"], False, reply)
+            self.assertEqual(reply["code"], "malformed", reply)
         self.assertTrue(self.request({"op": "status"})["ok"])
 
     # -- shutdown -----------------------------------------------------------
