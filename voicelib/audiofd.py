@@ -11,7 +11,8 @@ on the work/0.2.2-voice-snapshot-fd lineage, including its fix that closes
 every descriptor when a hand-off fails. That lineage deletes Piper and the
 mbrola fallback, so the function is carried over; the branch is not merged.
 
-Linux only, like the daemon, which already needs SO_PEERCRED.
+Linux only: memfd sealing and /proc are Linux interfaces. The daemon itself
+also runs on FreeBSD (voicelib/peercred.py); this module is a 15c item there.
 """
 
 from __future__ import annotations

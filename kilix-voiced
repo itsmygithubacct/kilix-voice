@@ -164,8 +164,6 @@ SttEngine = stt_lib.NullStt | stt_lib.VoskStt
 # Nothing downstream may add one back: dictation never presses Enter.
 _UNSAFE_FOR_PTY = re.compile("[\x00-\x1f\x7f\x80-\x9f\ud800-\udfff]")
 
-# struct ucred: pid_t, uid_t, gid_t.
-
 # The kitty fork creates the dictation socket, so its type is its choice. All
 # three preserve the message: SEQPACKET and DGRAM by construction, STREAM
 # because every datagram is one newline-terminated JSON line.

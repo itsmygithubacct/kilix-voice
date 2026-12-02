@@ -453,8 +453,9 @@ def _validated_socket(raw: object, session_dir: str) -> str:
     to exactly what was approved instead of re-resolving the original string.
 
     Containment is the perimeter, not the whole defence: the session directory
-    is mode 0700 and the daemon checks SO_PEERCRED on every accept, so an
-    attacker who could plant a link in there is already the user.
+    is mode 0700 and the daemon checks the peer's uid on every accept
+    (voicelib/peercred.py), so an attacker who could plant a link in there is
+    already the user.
     """
     if not isinstance(raw, str) or not raw:
         raise ProtocolError(
