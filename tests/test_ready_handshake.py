@@ -12,6 +12,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -54,6 +55,38 @@ class LiveHandshake(LiveDaemonTestCase):
             reply = protocol.decode(client.recv(MAX_REPLY_BYTES))
         self.assertTrue(reply["ok"], reply)
         self.assertEqual(reply["id"], "big")
+        self.assert_still_serving()
+
+    def test_an_announced_request_is_read_to_its_announced_size_in_parts(self):
+        # FreeBSD keeps no record boundaries, so the announced request can
+        # arrive over several reads. Sent here in two writes with a pause, as
+        # two records on Linux and as two partial reads on FreeBSD; either
+        # way the daemon must read up to the announced size, not one recv.
+        packet = large_status()
+        half = len(packet) // 2
+        with self.connect() as client:
+            self.assertTrue(handshake.announce(client, len(packet), "big"), self.log_tail())
+            self.assertEqual(client.send(packet[:half]), half)
+            time.sleep(0.3)
+            self.assertEqual(client.send(packet[half:]), len(packet) - half)
+            reply = protocol.decode(client.recv(MAX_REPLY_BYTES))
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["id"], "big")
+        self.assert_still_serving()
+
+    def test_an_announced_request_of_another_size_is_refused_unread(self):
+        packet = large_status()
+        for label, body, stop_writing in (("short", packet[:-10], True),
+                                          ("long", packet + b" " * 10, False)):
+            with self.subTest(body=label), self.connect() as client:
+                self.assertTrue(handshake.announce(client, len(packet), "big"))
+                client.send(body)
+                if stop_writing:
+                    client.shutdown(socket.SHUT_WR)
+                reply = protocol.decode(client.recv(MAX_REPLY_BYTES))
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(reply["code"], protocol.ERR_MALFORMED, reply)
+                self.assertIn("announced", reply["error"])
         self.assert_still_serving()
 
     def test_ready_reply_names_the_limit(self):

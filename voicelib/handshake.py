@@ -7,7 +7,8 @@ DESIGN.md, "Requests larger than one unaided record". In short:
 - A larger one (up to MAX_REQUEST_BYTES) is announced first. The client sends
   ``{"op": "ready", "bytes": N}``; the daemon raises SO_RCVBUF on the accepted
   socket (make_room) and answers ``{"ok": true, "ready": true}``; only then does
-  the client send the request, on the same connection.
+  the client send the request, on the same connection. The daemon reads exactly
+  N bytes: FreeBSD keeps no record boundaries, so it may take several reads.
 - A daemon older than minor 3 answers `ready` with the `unsupported` code and
   hangs up, as it does for any unknown op. announce() reports that as False and
   the caller sends the request on a new connection, the old way. Such daemons

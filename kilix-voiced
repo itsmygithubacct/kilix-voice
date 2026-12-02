@@ -573,6 +573,26 @@ class _Deferred:
         return self._compute()
 
 
+def _read_announced(conn, size: int) -> bytes | None:
+    """Read the request a `ready` record announced: exactly ``size`` bytes.
+
+    Linux delivers it as one record. FreeBSD keeps no record boundaries on a
+    local SOCK_SEQPACKET connection, so one recv returns whatever has arrived
+    and the rest follows; the announced size says where the request ends.
+    None when the peer stops short or sends more. The connection's timeout
+    bounds the wait.
+    """
+    parts: list[bytes] = []
+    received = 0
+    while received < size:
+        part = conn.recv(size - received + 1)
+        if not part:
+            return None
+        parts.append(part)
+        received += len(part)
+    return b"".join(parts) if received == size else None
+
+
 def _is_ready_record(raw: bytes) -> bool:
     """Whether the first record on a connection is a `ready` handshake.
 
@@ -617,7 +637,9 @@ class _ReceivingConnection:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 self.fds.extend(struct.unpack(f"{len(blob) // _FD_SIZE}i", blob))
         # More descriptors than fit: the kernel closed the rest and says so.
-        self.truncated = bool(msg_flags & socket.MSG_CTRUNC)
+        # Sticky: an announced request is read in several parts on FreeBSD,
+        # and a later clean read must not hide an earlier cut batch.
+        self.truncated = self.truncated or bool(msg_flags & socket.MSG_CTRUNC)
         return data
 
     def close_descriptors(self) -> None:
@@ -1428,10 +1450,17 @@ class Daemon(OwnedTurns):
             raw = conn.recv(MAX_REQUEST_BYTES + 1)
             if raw and _is_ready_record(raw):
                 answer = self._ready(conn, raw)
-                if answer is not None:
+                if isinstance(answer, dict):
                     return answer
-                space = handshake.receive_space(conn)
-                raw = conn.recv(MAX_REQUEST_BYTES + 1)
+                raw = _read_announced(conn, answer)
+                if raw is None:
+                    return protocol.reply_error(
+                        f"the announced {answer}-byte request did not arrive "
+                        "as exactly that many bytes, so it was not read. Send "
+                        "exactly the size given in the ready record.",
+                        protocol.ERR_MALFORMED)
+                # Its whole size was read on purpose: nothing was cut.
+                space = None
         except socket.timeout:
             self._debug("a client connected and sent nothing")
             return None
@@ -1458,8 +1487,9 @@ class Daemon(OwnedTurns):
             return self._dispatch(raw, tuple(conn.fds), conn.truncated)
         return self._dispatch(raw)
 
-    def _ready(self, conn: socket.socket, raw: bytes) -> dict | None:
-        """Answer a `ready` record: None once room is made and acknowledged.
+    def _ready(self, conn: socket.socket, raw: bytes) -> dict | int:
+        """Answer a `ready` record: the announced size once room is made and
+        acknowledged.
 
         Otherwise the refusal to send instead, and the connection ends there.
         """
@@ -1477,7 +1507,7 @@ class Daemon(OwnedTurns):
                 f"this host: {error}", protocol.ERR_UNAVAILABLE)
         conn.send(protocol.encode_reply(protocol.reply_ok(
             ready["id"], ready=True, max_request_bytes=MAX_REQUEST_BYTES)))
-        return None
+        return ready["bytes"]
 
     def _dispatch(self, raw: bytes, fds: tuple[int, ...] = (),
                   truncated: bool = False) -> dict:
