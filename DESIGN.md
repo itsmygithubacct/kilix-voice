@@ -84,7 +84,9 @@ Booleans are false for `"" 0 no false off disabled` (case-insensitive).
    except space; strip DEL (0x7f); strip CSI/OSC introducers. A recogniser
    should never emit these, but the sink is a PTY.
 4. **Nothing leaves the machine.** No network calls at runtime, ever.
-5. Sockets 0600, directories 0700, `SO_PEERCRED` uid checked on every accept.
+5. Sockets 0600, directories 0700, peer uid checked on every accept (`SO_PEERCRED`
+   on Linux, `LOCAL_PEERCRED` on FreeBSD; `voicelib/peercred.py`, which refuses to
+   serve anywhere it cannot read one).
 6. **A speak request selects only registered synthesis.** A caller may name a
    catalogued model family, validated voice token, and preset rate. It can
    never supply an executable, model path, URL, or download action.

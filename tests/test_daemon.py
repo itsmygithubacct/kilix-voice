@@ -33,6 +33,8 @@ import tempfile
 import time
 import unittest
 
+from voicelib import peercred
+
 DAEMON = pathlib.Path(__file__).resolve().parent.parent / "kilix-voiced"
 
 # Generous: a loaded machine may take a while to fork an interpreter, and a
@@ -49,8 +51,8 @@ IDLE_SECONDS = "120"
 MAX_REPLY_BYTES = 1 << 20
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"),
-                     "kilix-voiced needs SO_PEERCRED and AF_UNIX/SOCK_SEQPACKET")
+@unittest.skipUnless(peercred.supported(),
+                     "kilix-voiced needs peer credentials (SO_PEERCRED or LOCAL_PEERCRED)")
 class DaemonTestCase(unittest.TestCase):
     """One daemon per test, in its own session directory."""
 

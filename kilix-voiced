@@ -11,7 +11,8 @@ Wire protocol: line-delimited JSON over ``<session>/control.sock``, an
 ``AF_UNIX``/``SOCK_SEQPACKET`` socket in a directory only this user can enter.
 One request per connection, one reply, then the connection closes — a client
 that holds a connection open cannot stall anybody else's request.  Every
-accepted connection is checked with ``SO_PEERCRED``.
+accepted connection is checked with the kernel's peer credentials
+(``SO_PEERCRED`` on Linux, ``LOCAL_PEERCRED`` on FreeBSD).
 
     {"op":"speak","text":"…"}        -> {"ok":true,"id":"","chunks":3}
     {"op":"stop-speech"}             -> {"ok":true,"id":"","stopped":true}
@@ -110,7 +111,8 @@ for _package_root in (_INSTALLED_LIB, _HERE):
 from voicelib import (
     consent,  # noqa: E402  (the import follows the path bootstrap)
     __version__, accelerator, audio, audio_input, audiofd, daemon_config, events,
-    jobs, models, paths, processes, protocol, settings, stt as stt_lib, tts as tts_lib, util)
+    jobs, models, paths, peercred, processes, protocol, settings,
+    stt as stt_lib, tts as tts_lib, util)
 from voicelib.arbiter import Arbiter, ArbiterError  # noqa: E402
 from voicelib.cancel import (  # noqa: E402
     Cancellation, Cancelled, CancellationError, DeadlineExceeded)
@@ -163,7 +165,6 @@ SttEngine = stt_lib.NullStt | stt_lib.VoskStt
 _UNSAFE_FOR_PTY = re.compile("[\x00-\x1f\x7f\x80-\x9f\ud800-\udfff]")
 
 # struct ucred: pid_t, uid_t, gid_t.
-_UCRED = struct.Struct("iII")
 
 # The kitty fork creates the dictation socket, so its type is its choice. All
 # three preserve the message: SEQPACKET and DGRAM by construction, STREAM
@@ -1023,11 +1024,12 @@ class Daemon(OwnedTurns):
 
     def _bind(self) -> None:
         """Create the control socket, private to this user."""
-        if not hasattr(socket, "SO_PEERCRED"):
+        if not peercred.supported():
             raise DaemonError(
-                "this platform has no SO_PEERCRED, so the daemon cannot prove "
-                "who is on the other end of a connection. kilix-voiced runs on "
-                "Linux; there is no safe way to serve voice here.")
+                f"this platform ({sys.platform}) has neither SO_PEERCRED nor "
+                "LOCAL_PEERCRED, so the daemon cannot prove who is on the other "
+                "end of a connection. kilix-voiced runs on Linux and FreeBSD; "
+                "there is no safe way to serve voice here.")
         self._clear_stale_socket()
         endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         # bind() applies the umask and there is no way to fix the mode up on
@@ -1238,15 +1240,12 @@ class Daemon(OwnedTurns):
     def _peer_uid(self, conn: socket.socket) -> int:
         """Return the uid of the process on the other end of ``conn``."""
         try:
-            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                  _UCRED.size)
+            return peercred.peer_credentials(conn).uid
         except OSError as error:
             raise DaemonError(
                 f"cannot read the peer's credentials: {error}. Refusing the "
                 "connection; kilix-voiced only serves connections it can "
                 "attribute to a user.") from error
-        _pid, uid, _gid = _UCRED.unpack(raw)
-        return uid
 
     def _accept_one(self) -> None:
         try:
