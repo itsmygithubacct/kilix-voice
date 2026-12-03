@@ -190,6 +190,41 @@ class ServedByTheRealAcceptLoop(unittest.TestCase):
         self.assertIsInstance(replies[0], dict, replies)
         self.assertEqual(replies[0]["code"], protocol.ERR_MALFORMED, replies[0])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux keeps the three records apart")
+    def test_one_request_never_holds_more_than_MAX_INBOUND_FDS_descriptors(self):
+        packet = packet_of(150_000)
+        connected = threading.Event()
+        opened: list[int] = []
+
+        def client_side():
+            client = self.connect()
+            connected.set()
+            if not handshake.announce(client, len(packet), "r"):
+                return
+            third = len(packet) // 3 + 1
+            for start in range(0, len(packet), third):
+                fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(audiofd.MAX_INBOUND_FDS)]
+                opened.extend(fds)
+                client.sendmsg([packet[start:start + third]], [(
+                    socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                    struct.pack(f"{len(fds)}i", *fds))])
+            try:
+                client.recv(1 << 20)
+            except OSError:
+                pass
+
+        sender = threading.Thread(target=client_side, daemon=True)
+        sender.start()
+        self.assertTrue(connected.wait(10))
+        self.serve_one()
+        sender.join(30)
+        for fd in opened:
+            os.close(fd)
+        self.assertEqual(len(self.dispatched), 1, self.dispatched)
+        _size, held, truncated = self.dispatched[0]
+        self.assertLessEqual(held, audiofd.MAX_INBOUND_FDS, self.dispatched)
+        self.assertTrue(truncated, "descriptors past the cap were dropped without saying so")
+
 
 if __name__ == "__main__":
     unittest.main()

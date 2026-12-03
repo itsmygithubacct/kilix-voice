@@ -651,7 +651,15 @@ class _ReceivingConnection:
             flags | socket.MSG_CMSG_CLOEXEC)
         for level, kind, blob in ancillary:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                self.fds.extend(struct.unpack(f"{len(blob) // _FD_SIZE}i", blob))
+                # The cap holds for the whole request, not each read: an announced
+                # body takes as many reads as the peer likes. Past it, close the rest
+                # and mark the batch cut, as the kernel does within one read.
+                for fd in struct.unpack(f"{len(blob) // _FD_SIZE}i", blob):
+                    if len(self.fds) < self._max_fds:
+                        self.fds.append(fd)
+                    else:
+                        os.close(fd)
+                        self.truncated = True
         # More descriptors than fit: the kernel closed the rest and says so.
         # Sticky: an announced request is read in several parts on FreeBSD,
         # and a later clean read must not hide an earlier cut batch.
