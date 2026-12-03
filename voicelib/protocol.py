@@ -61,8 +61,8 @@ PROTOCOL_MAJOR = 1
 # message after its last descriptor. A client that declares nothing, or minor
 # 1, parses every reply and datagram it understood before.
 # Minor 3 adds the opt-in `ready` handshake (DESIGN.md, "Requests larger than
-# one unaided record"): a client about to send a request larger than
-# UNAIDED_RECORD_BYTES first asks for room. Smaller requests, and every client
+# one unaided record"): a client about to send a request of
+# UNAIDED_RECORD_BYTES or more first asks for room. Smaller requests, and every client
 # that never sends `ready`, are served exactly as under minor 2.
 PROTOCOL_MINOR = 3
 PROTOCOL_VERSION = f"{PROTOCOL_MAJOR}.{PROTOCOL_MINOR}"
@@ -631,7 +631,7 @@ def ready_request(request_id: str, size: int) -> dict:
 def validate_ready(msg: dict) -> dict:
     """Normalise a `ready` record: ``{"id": ..., "bytes": N}``.
 
-    ``bytes`` is the encoded size of the request that follows, from more than
+    ``bytes`` is the encoded size of the request that follows, from
     UNAIDED_RECORD_BYTES (smaller requests need no handshake) to
     MAX_REQUEST_BYTES (larger ones are refused before anything is sent).
     """
@@ -644,9 +644,9 @@ def validate_ready(msg: dict) -> dict:
     if isinstance(size, bool) or not isinstance(size, int):
         raise ProtocolError("'bytes' must be the integer size of the request "
                             "that follows the ready record.")
-    if not UNAIDED_RECORD_BYTES < size <= MAX_REQUEST_BYTES:
+    if not UNAIDED_RECORD_BYTES <= size <= MAX_REQUEST_BYTES:
         raise ProtocolError(
-            f"'bytes' must be more than {UNAIDED_RECORD_BYTES} (smaller requests "
+            f"'bytes' must be at least {UNAIDED_RECORD_BYTES} (smaller requests "
             f"are sent without ready) and at most {MAX_REQUEST_BYTES}, got "
             f"{_echo(size)}.", code=ERR_TOO_LARGE if size > MAX_REQUEST_BYTES
             else ERR_MALFORMED)

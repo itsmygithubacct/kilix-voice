@@ -192,7 +192,7 @@ def validate_request(msg: dict, session_dir: str) -> dict
 
 One encoded control request is at most `MAX_REQUEST_BYTES` (192 KiB). Linux
 delivers a record that size whole; other hosts need the `ready` handshake below
-for anything over `UNAIDED_RECORD_BYTES` (64 KiB). A `speak` request
+for anything of `UNAIDED_RECORD_BYTES` (64 KiB) or more. A `speak` request
 requires non-empty `text` and may additionally carry `model`, `voice`, and
 `rate`. `model` must be in `voicelib.models.TTS_MODEL_IDS`; `voice` must match
 `[A-Za-z0-9_+-]{1,32}`; and `rate` must be one of 120, 150, 170, 200, or 240.
@@ -212,9 +212,9 @@ sender's `send()` returns 65,536 and the daemon reads a 65,536-byte record. Only
 `SO_SNDBUF`, does not). So a client announces a large request first
 (`voicelib/handshake.py`):
 
-1. A request of at most `UNAIDED_RECORD_BYTES` is sent as it always was: one
+1. A request smaller than `UNAIDED_RECORD_BYTES` is sent as it always was: one
    record after `connect()`. No extra round trip.
-2. For a larger one the client sends `{"op": "ready", "id": ..., "v": "1.3",
+2. For one of that size or more the client sends `{"op": "ready", "id": ..., "v": "1.3",
    "bytes": N}`. The daemon raises `SO_RCVBUF` on that connection, checks what the
    kernel granted, and answers `{"ok": true, "ready": true, "max_request_bytes":
    ...}`; the client then sends the request on the same connection. The daemon

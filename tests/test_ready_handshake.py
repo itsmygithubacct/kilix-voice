@@ -197,9 +197,22 @@ class ClientAgainstAnOlderDaemon(unittest.TestCase):
 
 
 class Thresholds(unittest.TestCase):
-    def test_only_records_over_the_unaided_size_are_announced(self):
-        self.assertFalse(handshake.needs_announcement(b"x" * protocol.UNAIDED_RECORD_BYTES))
-        self.assertTrue(handshake.needs_announcement(b"x" * (protocol.UNAIDED_RECORD_BYTES + 1)))
+    def test_records_from_the_unaided_size_up_are_announced(self):
+        self.assertFalse(handshake.needs_announcement(b"x" * (protocol.UNAIDED_RECORD_BYTES - 1)))
+        self.assertTrue(handshake.needs_announcement(b"x" * protocol.UNAIDED_RECORD_BYTES))
+
+    def test_the_client_announces_every_record_the_daemon_could_take_for_cut(self):
+        # A record that fills the receive space may have been cut. Where that space is
+        # UNAIDED_RECORD_BYTES (FreeBSD), every size the daemon would refuse unannounced
+        # must be one the client announces, and one validate_ready accepts.
+        space = protocol.UNAIDED_RECORD_BYTES
+        for size in (space - 1, space, space + 1):
+            with self.subTest(size=size):
+                cut = handshake.record_may_be_cut(size, space)
+                self.assertEqual(handshake.needs_announcement(b"x" * size), cut)
+                if cut:
+                    self.assertEqual(protocol.validate_ready(
+                        {"op": "ready", "id": "r", "bytes": size})["bytes"], size)
 
     def test_a_record_that_fills_the_receive_space_may_be_cut(self):
         self.assertTrue(handshake.record_may_be_cut(65536, 65536))

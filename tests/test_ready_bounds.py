@@ -1,0 +1,131 @@
+"""Bounds of an announced request, served by the daemon's real accept loop.
+
+From the independent 15b review (lanes/15ab/REVIEW-15b-opus-20261203.md): each
+test here failed on e8aa197. The live tests drive the real Daemon._accept_one
+(as tests/test_daemon_descriptors does), with only _dispatch replaced by a
+recorder, so every byte the daemon reads goes through its own read path.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_loader(
+    "kilix_voiced_ready_bounds", importlib.machinery.SourceFileLoader(
+        "kilix_voiced_ready_bounds", os.path.join(ROOT, "kilix-voiced")))
+voiced = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(voiced)
+
+from voicelib import audiofd, handshake, protocol  # noqa: E402
+
+# What FreeBSD 15.1 reports for SO_RCVBUF on an accepted local SOCK_SEQPACKET
+# connection (net.local.seqpacket.recvspace).
+FREEBSD_RECEIVE_SPACE = 65536
+
+
+def packet_of(size: int) -> bytes:
+    """A valid status request whose encoded frame is exactly ``size`` bytes."""
+    base = len(protocol.encode({"op": "status", "id": "r", "pad": ""}))
+    packet = protocol.encode({"op": "status", "id": "r", "pad": "x" * (size - base)})
+    assert len(packet) == size, len(packet)
+    return packet
+
+
+class ServedByTheRealAcceptLoop(unittest.TestCase):
+    def setUp(self) -> None:
+        self.session = os.path.realpath(tempfile.mkdtemp(prefix="kv-bounds-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.session, True)
+        self.path = os.path.join(self.session, "c.sock")
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.listener.close)
+        self.listener.bind(self.path)
+        self.listener.listen(4)
+        self.listener.setblocking(False)
+        self.dispatched: list[tuple[int, int, bool]] = []
+        d = object.__new__(voiced.Daemon)
+        d._socket = self.listener
+        d._session_dir = self.session
+        d._stopping = threading.Event()
+        d._lock = threading.RLock()
+        d._speech = None
+        d._player = None
+        d._arbiter = mock.Mock()
+        d._touch = lambda: None
+        d._warn = lambda *a, **k: None
+        d._debug = lambda *a, **k: None
+
+        def dispatch(raw, fds=(), truncated=False):
+            self.dispatched.append((len(raw), len(fds), truncated))
+            return protocol.reply_ok("r")
+        d._dispatch = dispatch
+        self.daemon = d
+
+    def connect(self) -> socket.socket:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(client.close)
+        client.settimeout(30)
+        client.connect(self.path)
+        return client
+
+    def serve_one(self) -> float:
+        started = time.monotonic()
+        self.daemon._accept_one()
+        return time.monotonic() - started
+
+    def test_a_current_client_can_send_a_request_of_exactly_64_KiB_where_records_are_cut(self):
+        packet = packet_of(protocol.UNAIDED_RECORD_BYTES)
+        # Whatever a current client decides about this size, the daemon must accept it.
+        announce = handshake.needs_announcement(packet)
+        real_space = handshake.receive_space
+        calls = []
+
+        def freebsd_space(conn):
+            # The first look is the one _answer takes before its first read: what
+            # FreeBSD reports for a fresh accepted connection. Later looks
+            # (make_room) see the real socket.
+            calls.append(1)
+            return FREEBSD_RECEIVE_SPACE if len(calls) == 1 else real_space(conn)
+
+        result = {}
+        connected = threading.Event()
+
+        def client_side():
+            client = self.connect()
+            connected.set()
+            try:
+                if announce and not handshake.announce(client, len(packet), "r"):
+                    result["reply"] = "older daemon"
+                    return
+                self.assertEqual(client.send(packet), len(packet))
+                result["reply"] = protocol.decode(client.recv(1 << 20))
+            except Exception as error:      # surfaced below
+                result["reply"] = repr(error)
+
+        sender = threading.Thread(target=client_side, daemon=True)
+        sender.start()
+        self.assertTrue(connected.wait(10))
+        # The record arrives whole (it fits a 64 KiB receive space exactly), but the
+        # daemon sees FreeBSD's receive space and cannot tell it from a cut one.
+        with mock.patch.object(voiced.handshake, "receive_space", side_effect=freebsd_space):
+            self.serve_one()
+        sender.join(30)
+        reply = result.get("reply")
+        self.assertIsInstance(reply, dict, reply)
+        self.assertTrue(reply["ok"], f"a current client's {len(packet)}-byte request, "
+                        f"neither announceable nor accepted unannounced: {reply}")
+
+
+if __name__ == "__main__":
+    unittest.main()

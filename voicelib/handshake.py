@@ -2,9 +2,9 @@
 
 DESIGN.md, "Requests larger than one unaided record". In short:
 
-- A request of at most protocol.UNAIDED_RECORD_BYTES is sent as before: one
+- A request smaller than protocol.UNAIDED_RECORD_BYTES is sent as before: one
   record straight after connect(). Nothing here runs for it.
-- A larger one (up to MAX_REQUEST_BYTES) is announced first. The client sends
+- One of that size or more (up to MAX_REQUEST_BYTES) is announced first. The client sends
   ``{"op": "ready", "bytes": N}``; the daemon raises SO_RCVBUF on the accepted
   socket (make_room) and answers ``{"ok": true, "ready": true}``; only then does
   the client send the request, on the same connection. The daemon reads exactly
@@ -79,7 +79,7 @@ def make_room(conn: socket.socket) -> int:
 
 def needs_announcement(packet: bytes) -> bool:
     """Whether ``packet`` must be announced with `ready` before it is sent."""
-    return len(packet) > protocol.UNAIDED_RECORD_BYTES
+    return len(packet) >= protocol.UNAIDED_RECORD_BYTES
 
 
 def announce(endpoint: socket.socket, size: int, request_id: str = "",
