@@ -226,6 +226,37 @@ class ServedByTheRealAcceptLoop(unittest.TestCase):
         self.assertTrue(truncated, "descriptors past the cap were dropped without saying so")
 
 
+
+class _ScriptedSocket(socket.socket):
+    """A real socket object whose recvmsg replays scripted (data, descriptors) reads."""
+
+    def __init__(self, reads):
+        super().__init__(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.reads = list(reads)
+
+    def recvmsg(self, size, ancillary_size=0, flags=0):
+        data, fds = self.reads.pop(0)
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack(f"{len(fds)}i", *fds))] if fds else []
+        return data, ancillary, 0, None
+
+
+class DescriptorCapAcrossReads(unittest.TestCase):
+    def test_the_cap_holds_for_the_connection_and_extras_are_closed_at_once(self):
+        # Kernel-independent: FreeBSD merges the live test's records into one read.
+        cap = audiofd.MAX_INBOUND_FDS
+        batches = [[os.open(os.devnull, os.O_RDONLY) for _ in range(cap)] for _ in range(3)]
+        conn = _ScriptedSocket([(b"part", batch) for batch in batches])
+        self.addCleanup(conn.close)
+        inbound = voiced._ReceivingConnection(conn, cap)
+        self.addCleanup(inbound.close_descriptors)
+        for _ in batches:
+            self.assertEqual(inbound.recv(16), b"part")
+        self.assertEqual(inbound.fds, batches[0])
+        self.assertTrue(inbound.truncated)
+        for fd in batches[1] + batches[2]:
+            with self.assertRaises(OSError, msg=f"descriptor {fd} past the cap was kept open"):
+                os.fstat(fd)
+
 class SkipGuard(unittest.TestCase):
     def test_daemon_tests_skip_where_peer_credentials_are_unsupported(self):
         path = os.path.join(ROOT, "tests", "test_daemon.py")
