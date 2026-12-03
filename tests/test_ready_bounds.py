@@ -226,5 +226,19 @@ class ServedByTheRealAcceptLoop(unittest.TestCase):
         self.assertTrue(truncated, "descriptors past the cap were dropped without saying so")
 
 
+class SkipGuard(unittest.TestCase):
+    def test_daemon_tests_skip_where_peer_credentials_are_unsupported(self):
+        path = os.path.join(ROOT, "tests", "test_daemon.py")
+        spec = importlib.util.spec_from_file_location("test_daemon_skip_guard", path)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch("voicelib.peercred.supported", return_value=False):
+            spec.loader.exec_module(module)
+        self.assertTrue(
+            getattr(module.DaemonTestCase, "__unittest_skip__", False),
+            "DaemonTestCase is not skipped without peer credentials")
+        self.assertFalse(hasattr(module._seqpacket_merges_writes, "__unittest_skip__"),
+                         "the skip guard decorates a helper instead of the class")
+
+
 if __name__ == "__main__":
     unittest.main()

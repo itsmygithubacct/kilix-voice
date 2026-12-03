@@ -51,8 +51,6 @@ IDLE_SECONDS = "120"
 MAX_REPLY_BYTES = 1 << 20
 
 
-@unittest.skipUnless(peercred.supported(),
-                     "kilix-voiced needs peer credentials (SO_PEERCRED or LOCAL_PEERCRED)")
 def _seqpacket_merges_writes() -> bool:
     """Whether two queued writes on a local SOCK_SEQPACKET pair read as one.
 
@@ -66,6 +64,8 @@ def _seqpacket_merges_writes() -> bool:
         return right.recv(16) == b"abcd"
 
 
+@unittest.skipUnless(peercred.supported(),
+                     "kilix-voiced needs peer credentials (SO_PEERCRED or LOCAL_PEERCRED)")
 class DaemonTestCase(unittest.TestCase):
     """One daemon per test, in its own session directory."""
 
