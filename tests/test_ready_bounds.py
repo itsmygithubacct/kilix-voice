@@ -126,6 +126,70 @@ class ServedByTheRealAcceptLoop(unittest.TestCase):
         self.assertTrue(reply["ok"], f"a current client's {len(packet)}-byte request, "
                         f"neither announceable nor accepted unannounced: {reply}")
 
+    def test_an_announced_request_is_read_within_one_request_timeout(self):
+        packet = packet_of(150_000)
+        parts = 5
+        gap = voiced.REQUEST_TIMEOUT_S * 0.6
+        connected = threading.Event()
+        replies = []
+
+        def client_side():
+            client = self.connect()
+            connected.set()
+            if not handshake.announce(client, len(packet), "r"):
+                return
+            step = len(packet) // parts + 1
+            try:
+                for start in range(0, len(packet), step):
+                    client.send(packet[start:start + step])
+                    time.sleep(gap)
+            except OSError:
+                pass                # the daemon gave up on the body and hung up
+            try:
+                replies.append(protocol.decode(client.recv(1 << 20)))
+            except (OSError, ValueError):
+                pass
+
+        sender = threading.Thread(target=client_side, daemon=True)
+        sender.start()
+        self.assertTrue(connected.wait(10))
+        took = self.serve_one()
+        sender.join(30)
+        # The accept loop answers one connection at a time (_accept_one runs inline),
+        # so this is how long every other client -- a `stop`, a `status` -- waited.
+        self.assertLessEqual(
+            took, voiced.REQUEST_TIMEOUT_S + 1.0,
+            f"one same-uid connection held the serve loop for {took:.1f} s "
+            f"(REQUEST_TIMEOUT_S = {voiced.REQUEST_TIMEOUT_S}); dispatched: {self.dispatched}")
+        self.assertEqual(self.dispatched, [])
+        if replies:     # refused, never served, when the peer is still there to hear it
+            self.assertEqual(replies[0]["code"], protocol.ERR_MALFORMED, replies[0])
+
+    def test_a_short_body_without_eof_is_refused_when_its_time_is_up(self):
+        packet = packet_of(150_000)
+        connected = threading.Event()
+        replies = []
+
+        def client_side():
+            client = self.connect()
+            connected.set()
+            if not handshake.announce(client, len(packet), "r"):
+                return
+            client.send(packet[:1000])          # and then nothing, connection open
+            try:
+                replies.append(protocol.decode(client.recv(1 << 20)))
+            except (OSError, ValueError) as error:
+                replies.append(repr(error))
+
+        sender = threading.Thread(target=client_side, daemon=True)
+        sender.start()
+        self.assertTrue(connected.wait(10))
+        self.serve_one()
+        sender.join(30)
+        self.assertEqual(self.dispatched, [])
+        self.assertIsInstance(replies[0], dict, replies)
+        self.assertEqual(replies[0]["code"], protocol.ERR_MALFORMED, replies[0])
+
 
 if __name__ == "__main__":
     unittest.main()

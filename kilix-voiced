@@ -579,17 +579,33 @@ def _read_announced(conn, size: int) -> bytes | None:
     Linux delivers it as one record. FreeBSD keeps no record boundaries on a
     local SOCK_SEQPACKET connection, so one recv returns whatever has arrived
     and the rest follows; the announced size says where the request ends.
-    None when the peer stops short or sends more. The connection's timeout
-    bounds the wait.
+    None when the peer stops short, sends more, or has not sent it all within
+    REQUEST_TIMEOUT_S of the ready reply. That deadline is for the whole body,
+    not each read: connections are answered one at a time, so a peer dripping a
+    byte per read must not hold every other request (a `stop`, say) behind it.
     """
     parts: list[bytes] = []
     received = 0
-    while received < size:
-        part = conn.recv(size - received + 1)
-        if not part:
-            return None
-        parts.append(part)
-        received += len(part)
+    deadline = time.monotonic() + REQUEST_TIMEOUT_S
+    settimeout = getattr(conn, "settimeout", None)
+    try:
+        while received < size:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            if settimeout is not None:
+                settimeout(left)
+            try:
+                part = conn.recv(size - received + 1)
+            except socket.timeout:
+                return None
+            if not part:
+                return None
+            parts.append(part)
+            received += len(part)
+    finally:
+        if settimeout is not None:
+            settimeout(REQUEST_TIMEOUT_S)   # the reply's own bound, as before
     return b"".join(parts) if received == size else None
 
 
@@ -1456,8 +1472,9 @@ class Daemon(OwnedTurns):
                 if raw is None:
                     return protocol.reply_error(
                         f"the announced {answer}-byte request did not arrive "
-                        "as exactly that many bytes, so it was not read. Send "
-                        "exactly the size given in the ready record.",
+                        f"as exactly that many bytes within {REQUEST_TIMEOUT_S:g} s, "
+                        "so it was not read. Send exactly the size given in the "
+                        "ready record, straight after the ready reply.",
                         protocol.ERR_MALFORMED)
                 # Its whole size was read on purpose: nothing was cut.
                 space = None

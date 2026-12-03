@@ -220,8 +220,10 @@ sender's `send()` returns 65,536 and the daemon reads a 65,536-byte record. Only
    ...}`; the client then sends the request on the same connection. The daemon
    reads exactly N bytes, over as many reads as it takes: FreeBSD keeps no record
    boundaries on a local `SOCK_SEQPACKET` connection (two queued `send()`s read
-   as one), so one read can return part of the request. A body that ends short
-   or runs past N is refused as `malformed`, unread. If the kernel grants too
+   as one), so one read can return part of the request. The whole body must
+   arrive within `REQUEST_TIMEOUT_S` of the ready reply, since the daemon answers
+   one connection at a time. A body that ends short, has not arrived by then, or
+   runs past N in the reads that complete it is refused as `malformed`, unread. If the kernel grants too
    little room, the daemon refuses with `unavailable`, naming
    `kern.ipc.maxsockbuf`.
 3. A daemon older than 1.3 answers `ready` as an unknown op (`unsupported`) and
