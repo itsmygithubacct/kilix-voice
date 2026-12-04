@@ -170,6 +170,68 @@ _UNSAFE_FOR_PTY = re.compile("[\x00-\x1f\x7f\x80-\x9f\ud800-\udfff]")
 _DICTATION_TYPES = (socket.SOCK_SEQPACKET, socket.SOCK_DGRAM,
                     socket.SOCK_STREAM)
 
+# FreeBSD's default net.local.dgram.maxdgram: the largest local datagram it
+# sends, whatever buffer sizes either end sets. Used when the value cannot be
+# read.
+_FREEBSD_DEFAULT_MAXDGRAM = 8192
+
+
+def _read_freebsd_maxdgram() -> int:
+    """Return net.local.dgram.maxdgram, read with sysctlbyname(3); 8192 if unreadable."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buffer = ctypes.create_string_buffer(8)
+        size = ctypes.c_size_t(len(buffer))
+        if libc.sysctlbyname(b"net.local.dgram.maxdgram", buffer,
+                             ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+            return _FREEBSD_DEFAULT_MAXDGRAM
+        value = int.from_bytes(buffer.raw[:size.value], sys.byteorder)
+    except (OSError, AttributeError, ValueError):
+        return _FREEBSD_DEFAULT_MAXDGRAM
+    return value if value > 0 else _FREEBSD_DEFAULT_MAXDGRAM
+
+
+_MAXDGRAM_CACHE: list[int | None] = []
+
+
+def _host_datagram_limit() -> int | None:
+    """The largest local datagram this host sends, when that is below a receiver message.
+
+    FreeBSD refuses a local datagram over net.local.dgram.maxdgram (8 KiB by
+    default) with EMSGSIZE, however large the socket buffers are, while a
+    receiver message may be up to MAX_REPLY_BYTES. Linux carries a whole
+    message with default buffers: None there. Read once.
+    """
+    if not _MAXDGRAM_CACHE:
+        _MAXDGRAM_CACHE.append(_read_freebsd_maxdgram()
+                               if sys.platform.startswith("freebsd") else None)
+    return _MAXDGRAM_CACHE[0]
+
+
+def _receiver_record_limit(receiver: socket.socket) -> int | None:
+    """The largest frame ``receiver`` can be sent in one record, if below MAX_REPLY_BYTES.
+
+    Only a datagram receiver has one: a seqpacket record carries a whole
+    receiver message on every supported system, and a stream has no records.
+    """
+    if getattr(receiver, "type", None) != socket.SOCK_DGRAM:
+        return None
+    limit = _host_datagram_limit()
+    if limit is None or limit >= protocol.MAX_REPLY_BYTES:
+        return None
+    return limit
+
+
+def _datagram_too_large(size: int, limit: int) -> protocol.MessageTooLarge:
+    """The refusal for a transcript one local datagram cannot carry."""
+    return protocol.MessageTooLarge(
+        f"the transcript is {size} bytes, more than this system sends in one "
+        f"local datagram ({limit} bytes, net.local.dgram.maxdgram), and the "
+        "dictation receiver is a datagram socket. Update Kilix: its dictation "
+        "receives on a seqpacket socket, which carries a transcript of up to "
+        f"{protocol.MAX_REPLY_BYTES} bytes.", size=size, limit=limit)
+
 
 class DaemonError(RuntimeError):
     """The daemon cannot serve a request; the message says what to do.
@@ -2468,7 +2530,14 @@ class Daemon(OwnedTurns):
             # Only a transcript is refused for its size here. An error always
             # has a frame (_message_frame), so it is never refused after it
             # settles.
-            protocol.encode(message, limit=protocol.MAX_REPLY_BYTES)
+            frame = protocol.encode(message, limit=protocol.MAX_REPLY_BYTES)
+            # A datagram receiver on a host whose datagrams are smaller than a
+            # message (FreeBSD, 8 KiB) cannot take this final in one record.
+            # Refused here, before it settles, for the same reason: the caller
+            # is told why, not left waiting for words the send would lose.
+            limit = _receiver_record_limit(turn.receiver)
+            if limit is not None and len(frame) > limit:
+                raise _datagram_too_large(len(frame), limit)
         code = message.get("code")
         if "final" in message:
             outcome, code, prose = jobs.OUTCOME_COMPLETED, None, ""
@@ -3128,6 +3197,13 @@ class Daemon(OwnedTurns):
         guarded = _guard_message(message)
         frame = _message_frame(guarded)
         fds = tuple(getattr(guarded, "fds", ()))
+        limit = _receiver_record_limit(receiver)
+        if (limit is not None and len(frame) > limit
+                and getattr(message, "droppable", False)):
+            # Progress the receiver's datagrams cannot carry is dropped, as
+            # when its queue is full: the turn goes on, and its final is
+            # refused by size before it settles if it is too large as well.
+            return True
         try:
             if not getattr(message, "nonblocking", False):
                 _transmit(receiver, frame, fds, channel=_CHANNEL_MESSAGE)
@@ -3149,6 +3225,10 @@ class Daemon(OwnedTurns):
             self._warn("a receiver is not reading; the message was not delivered")
             return False
         except OSError as error:
+            if error.errno == errno.EMSGSIZE and getattr(message, "droppable", False):
+                # The record is too large for this receiver, which is still
+                # there: progress is dropped, the turn is not ended.
+                return True
             # The message itself is never logged: it is what the user said.
             self._warn(f"the receiver stopped listening: {error}")
             return False
