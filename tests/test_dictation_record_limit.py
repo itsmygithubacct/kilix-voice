@@ -204,16 +204,22 @@ class RealSocketTests(RecordLimitTestCase):
 
     @staticmethod
     def read_all(peer):
+        """Every message until the turn's connection ends, taken by line.
+
+        Each frame is one line of JSON. FreeBSD 15 reads queued seqpacket
+        records as one byte stream, joined or split at any byte.
+        """
         peer.settimeout(1.0)
-        messages = []
+        data = b""
         while True:
             try:
                 record = peer.recv(1 << 17)
             except socket.timeout:
-                return messages
+                break
             if not record:
-                return messages
-            messages.append(json.loads(record))
+                break
+            data += record
+        return [json.loads(line) for line in data.split(b"\n") if line]
 
     def test_a_final_near_the_message_limit_reaches_a_seqpacket_receiver(self):
         endpoint, peer = self.receiver(socket.SOCK_SEQPACKET)
